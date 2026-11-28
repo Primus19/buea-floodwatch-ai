@@ -18,6 +18,6 @@ class Handler(BaseHTTPRequestHandler):
      with urllib.request.urlopen(url,timeout=20) as r: cache=r.read();stamp=time.time()
     data=cache
    except Exception: status=503;data=b'{"error":"Weather feed unavailable"}'
-  else: data=os.environ.get('APP_HTML',Path('static/index.html').read_text()).encode()
+  else: data=(os.environ.get('APP_HTML') or (Path(__file__).resolve().parent / 'static/index.html').read_text()).encode()
   self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
 if __name__=='__main__': ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8080'))),Handler).serve_forever()
