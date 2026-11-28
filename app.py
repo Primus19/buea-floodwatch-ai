@@ -1,5 +1,6 @@
 """FloodWatch research dashboard. No real emergency broadcasts."""
-import json, os, sqlite3, threading, time, logging
+import json, os, sqlite3, threading, time, logging, base64
+from live_sources import compare_models, gpm_catalog, satellite_image
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.request import urlopen, Request
@@ -8,7 +9,7 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 ZONES = [
  {"id":"lower-farms","name":"Lower Farms","lat":4.170,"lon":9.220,"type":"Community"},
  {"id":"bokwaongo","name":"Bokwaongo","lat":4.160,"lon":9.230,"type":"Community"},
@@ -21,7 +22,7 @@ ZONES = [
 ]
 CURRENT = "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,weather_code"
 HOURLY = "precipitation,temperature_2m,relative_humidity_2m,wind_speed_10m,soil_moisture_0_to_1cm"
-ROUTES = {"/","/map","/weather","/risk","/alerts","/response","/history","/evaluation","/integrations","/residents"}
+ROUTES = {"/","/map","/weather","/risk","/alerts","/response","/history","/evaluation","/integrations","/residents","/live"}
 EVENTS = {"2023":{"start":"2023-03-15","end":"2023-03-21"},"2026":{"start":"2026-03-30","end":"2026-04-05"}}
 def now(): return datetime.now(timezone.utc).isoformat()
 def request_json(base, params):
@@ -103,11 +104,19 @@ class Handler(BaseHTTPRequestHandler):
                 year=p.split("/")[-1]
                 if year not in EVENTS: return self.send({"error":"Unknown event"},status=404)
                 return self.send({"archive":CACHE.get("archive"+year,86400*7),"nasa":CACHE.get("nasa"+year,86400*7)})
+            if p=="/api/live":
+                sat=CACHE.get("satellite_image",7200)
+                meta={**sat,"data":{k:v for k,v in sat["data"].items() if k!="image_b64"} if sat["data"] else None}
+                return self.send({"models":CACHE.get("model_compare",3600),"gpm_catalog":CACHE.get("gpm_catalog",3600),"imagery":meta,"server_time":now()})
+            if p=="/api/live/satellite.png":
+                sat=CACHE.get("satellite_image",7200)
+                if not sat["data"]: return self.send({"error":"Satellite browse image unavailable"},status=503)
+                return self.send(base64.b64decode(sat["data"]["image_b64"]),"image/png")
             if p=="/api/status":
                 return self.send({"version":VERSION,"server_time":now(),"feeds":{k:{j:v for j,v in CACHE.get(k,3600 if k=="forecast" else 86400*7).items() if j!="data"} for k in ["forecast","archive2023","archive2026","nasa2023","nasa2026"]},"persistent":PERSISTENT,"broadcast_enabled":False})
             if p in ROUTES:
                 return self.send((STATIC/"index.html").read_bytes(),"text/html; charset=utf-8")
-            if p in {"/static/app.js","/static/styles.css"}:
+            if p in {"/static/app.js","/static/styles.css","/static/live.js"}:
                 return self.send((ROOT/p.lstrip("/")).read_bytes(),"text/javascript; charset=utf-8" if p.endswith(".js") else "text/css; charset=utf-8")
             return self.send({"error":"Not found"},status=404)
         except Exception:
@@ -116,13 +125,15 @@ class Handler(BaseHTTPRequestHandler):
 def start():
     global CACHE,PERSISTENT
     logging.basicConfig(level=logging.INFO)
-    for f in ["index.html","app.js","styles.css"]:
+    for f in ["index.html","app.js","styles.css","live.js"]:
         if not (STATIC/f).is_file(): raise RuntimeError("Missing frontend asset: "+f)
     data=Path(os.environ.get("DATA_DIR","/data"))
     PERSISTENT=data.is_dir() and os.path.ismount(data)
     if not data.is_dir(): data=ROOT/"data";data.mkdir(exist_ok=True)
     CACHE=Cache(data/"floodwatch.sqlite")
     threading.Thread(target=worker,args=("forecast",forecast,1800),daemon=True).start()
+    for name,fn,interval in [("model_compare",compare_models,1800),("gpm_catalog",gpm_catalog,1800),("satellite_image",satellite_image,3600)]:
+        threading.Thread(target=worker,args=(name,fn,interval),daemon=True).start()
     for y in EVENTS:
         for prefix,fn in [("archive",historical),("nasa",nasa)]:
             threading.Thread(target=worker,args=(prefix+y,lambda fn=fn,y=y:fn(y),86400*7),daemon=True).start()
